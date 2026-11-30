@@ -208,3 +208,83 @@ def test_knowledge_nginx_restores_only_trusted_proxy_addresses(tmp_path, trusted
         backend.shutdown()
         backend.server_close()
         thread.join(timeout=2)
+
+
+def test_recognize_share_nginx_limits_each_restored_client_ip(tmp_path):
+    """共享识别每秒严格限五次且按恢复后的真实访客地址分别计数。"""
+    nginx = shutil.which("nginx")
+    if not nginx:
+        pytest.skip("本机未安装 Nginx")
+    source = (Path(__file__).parents[1] / "docker/nginx.conf").read_text()
+    blocks = re.findall(r"\t\tlocation = /recognize/share \{.*?\n\t\t\}", source, re.S)
+    assert len(blocks) == 1
+    assert "limit_req zone=recognize_share_client;" in blocks[0]
+    assert "burst=" not in blocks[0]
+    assert "limit_req_status 429;" in blocks[0]
+    realip = tmp_path / "cloudflare-realip.conf"
+    realip.write_text("set_real_ip_from 127.0.0.1;\n" +
+                      (Path(__file__).parents[1] / "docker/cloudflare-realip.conf").read_text())
+    route = blocks[0].replace('/etc/nginx/cloudflare-realip.conf', str(realip))
+    rate_zone = "limit_req_zone $binary_remote_addr zone=recognize_share_client:10m rate=1r/s;"
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), EchoBackend)
+    thread = threading.Thread(target=backend.serve_forever, daemon=True)
+    thread.start()
+    port = free_port()
+    config = tmp_path / "nginx.conf"
+    config.write_text(f'''
+        daemon off;
+        master_process off;
+        pid {tmp_path}/nginx.pid;
+        error_log stderr;
+        events {{ worker_connections 32; }}
+        http {{
+            access_log off;
+            client_body_temp_path {tmp_path}/body;
+            proxy_temp_path {tmp_path}/proxy;
+            proxy_cache_path {tmp_path}/cache levels=1:2 keys_zone=recognize_cache:1m max_size=10m;
+            {rate_zone}
+            upstream moviepilot_server {{ server 127.0.0.1:{backend.server_port}; }}
+            server {{ listen 127.0.0.1:{port}; {route} }}
+        }}
+    ''')
+    validation = subprocess.run([nginx, "-t", "-p", str(tmp_path), "-c", str(config)],
+                                 capture_output=True, text=True)
+    assert validation.returncode == 0, validation.stderr
+    process = subprocess.Popen([nginx, "-p", str(tmp_path), "-c", str(config)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        for _attempt in range(50):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            pytest.fail("隔离 Nginx 未启动")
+
+        def get_status(address: str, request_id: int) -> int:
+            """向隔离代理发送唯一查询并消费响应。"""
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                connection.request(
+                    "GET",
+                    f"/recognize/share?request={request_id}",
+                    headers={"CF-Connecting-IP": address},
+                )
+                response = connection.getresponse()
+                response.read()
+                return response.status
+            finally:
+                connection.close()
+
+        assert get_status("198.51.100.1", 1) == 200
+        assert get_status("198.51.100.2", 2) == 200
+        assert get_status("198.51.100.1", 3) == 429
+        time.sleep(1.1)
+        assert get_status("198.51.100.1", 4) == 200
+    finally:
+        process.terminate()
+        process.communicate(timeout=5)
+        backend.shutdown()
+        backend.server_close()
+        thread.join(timeout=2)
