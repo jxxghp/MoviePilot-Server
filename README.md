@@ -56,7 +56,7 @@ docker run -d \
 ghcr.io/jxxghp/moviepilot-server:latest
 ```
 
-PostgreSQL、Redis 和服务端的完整编排示例见 [docker/docker-compose.yml](docker/docker-compose.yml)。数据库、连接池、Worker 与 Redis 参数说明见 [数据库配置文档](docs/DATABASE_CONFIG.md)。
+PostgreSQL、Redis 和服务端的完整编排示例见 [docker/docker-compose.yml](docker/docker-compose.yml)。数据库、连接池、Worker 与 Redis 参数说明见 [数据库配置文档](docs/DATABASE_CONFIG.md)，2 核单机千级 QPS 流量与洪峰架构演进复盘见 [架构演进文档](docs/ARCHITECTURE_EVOLUTION.md)。
 
 应用启动时会自动检查并创建缺失的数据表。默认监听 `0.0.0.0:3001`。
 
