@@ -126,3 +126,7 @@ pytest tests
 ## 许可证
 
 许可证内容见 [docs/LICENSE](docs/LICENSE)。
+
+## 原生通行密钥域名关联
+
+官方统一节点的公开关联文件托管、自部署边界与正式签名验收见 [部署说明](docs/NATIVE_PASSKEYS.md)。普通 MoviePilot 自部署实例仍独立管理账号和认证，不需要另行部署中央账号服务。
