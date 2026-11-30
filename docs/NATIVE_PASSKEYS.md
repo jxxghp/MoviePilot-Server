@@ -28,6 +28,12 @@ Nginx 路由直接返回 JSON，未安装的文件返回 404，不会回退到�
 
 生产配置需单独审核并授权应用；Git 提交、Server 镜像发布不会自动重载宿主 Nginx。应用前先运行实际配置的 `nginx -t`，再按既有运维流程 reload，并逐个核对公网状态、MIME、响应正文、签名身份和平台关联结果。文件存在及 HTTP 200 本身不代表 App 已通过系统关联验证。
 
+## 已核验的 Android 分发身份
+
+`docker/passkeys/.well-known/assetlinks.json` 来自官方 `v2.0.16` 的 `MoviePilot-2.0.16-android-arm64-v8a.apk`。已核对 Release 的 SHA256SUMS、APK v2 签名和包名 `com.moviepilot.app`；证书 SHA-256 为 `10:C8:57:88:05:69:B6:29:23:D4:77:BE:D9:35:97:91:03:89:D0:E0:CC:C1:5C:DF:61:20:ED:79:34:93:4A:0C`。后续原生 App 必须延续相同正式证书，或经审核追加轮换证书。
+
+部署时仅复制已确认身份的平台文件到上述专用目录；未知 Apple/HarmonyOS 身份仍不生成文件，不能用占位文件启用平台。Nginx 和关联文件不打入 Python 业务镜像，需在宿主单独安装并测试、重载。
+
 ## 平台验收与限制
 
 - Apple：最终有效 Associated Domains entitlement、App ID 与 AASA 的 webcredentials 关系一致。

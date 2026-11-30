@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.get_login_creds"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.moviepilot.app",
+      "sha256_cert_fingerprints": [
+        "10:C8:57:88:05:69:B6:29:23:D4:77:BE:D9:35:97:91:03:89:D0:E0:CC:C1:5C:DF:61:20:ED:79:34:93:4A:0C"
+      ]
+    }
+  }
+]
