@@ -259,6 +259,26 @@ class MediaRecognizeShareService:
                 merged[key] = value
         return merged
 
+    @staticmethod
+    def _is_redundant_write(
+            existing: Optional[dict[str, Any]],
+            incoming: dict[str, Any],
+    ) -> bool:
+        """
+        判断同一缓存键的新上报是否未改变核心媒体身份且未补全缺失标题。
+
+        仅比对规范化的 media_source、media_id 以及标题是否从空变非空，
+        避免 keyword 大小写/空白差异或跨语言 title 变化触发无效 Redis 覆写。
+        """
+        if not existing:
+            return False
+        if (
+                existing.get("media_source") != incoming.get("media_source")
+                or existing.get("media_id") != incoming.get("media_id")
+        ):
+            return False
+        return not (incoming.get("title") and not existing.get("title"))
+
     async def _get_item(self, cache_key: Optional[str]) -> Optional[dict[str, Any]]:
         """
         按缓存键读取共享识别项
@@ -284,32 +304,60 @@ class MediaRecognizeShareService:
 
     async def upsert(self, item: MediaRecognizeShareItem) -> dict[str, Any]:
         """
-        新增或更新共享识别记录
+        新增或更新共享识别记录；核心媒体身份无变化且未补全缺失标题时跳过 Redis 写入。
         """
-        media_source, media_id = resolve_media_identity(item)
+        media_source, media_id = item.media_source, item.media_id
         if not media_source or not media_id:
             return {"code": 1, "message": "媒体来源和媒体ID必须同时有效"}
 
-        normalized_item = self._normalize_item_dict(item.model_dump())
-        if not normalized_item:
+        keyword = str(item.keyword or "").strip()
+        keyword_key = self._normalize_keyword(keyword)
+        media_type = self._normalize_media_type(item.type)
+        if not keyword_key or not media_type:
             return {"code": 1, "message": "关键字或媒体类型无效"}
 
-        cache_key = self._build_item_cache_key(
-            keyword=normalized_item.get("keyword"),
-            media_type=normalized_item.get("type"),
-            year=normalized_item.get("year"),
-            season=normalized_item.get("season"),
-            music_type=normalized_item.get("music_type"),
-        )
-        if not cache_key:
-            return {"code": 1, "message": "无法生成缓存键"}
+        year = self._normalize_year(item.year)
+        season = self._normalize_season(media_type, item.season)
+        music_type = self._normalize_music_type(media_type, item.music_type)
+        if media_type == "music" and not music_type:
+            return {"code": 1, "message": "关键字或媒体类型无效"}
+
+        season_key = "" if season is None else str(season)
+        cache_key = f"{keyword_key}|{media_type}|{year or ''}|{season_key}"
+        if music_type:
+            cache_key = f"{cache_key}|{music_type}"
+
+        title = str(item.title).strip() if item.title else None
+        normalized_item = {
+            "keyword": keyword,
+            "type": media_type,
+            "year": year,
+            "season": season,
+            "media_source": str(media_source),
+            "media_id": media_id,
+            "music_type": music_type,
+            "title": title,
+            "created_at": item.created_at,
+            "updated_at": item.updated_at,
+        }
+
+        existing = await self._get_item(cache_key)
+        if self._is_redundant_write(existing, normalized_item):
+            return {
+                "code": 0,
+                "message": "success",
+                "data": {"item": build_legacy_media_identity(existing)},
+            }
 
         redis = get_redis()
-        existing = await self._get_item(cache_key) or {}
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        normalized_item["created_at"] = existing.get("created_at") or now
+        normalized_item["created_at"] = (existing or {}).get("created_at") or now
         normalized_item["updated_at"] = now
-        merged_item = self._merge_item(existing, normalized_item)
+        merged_item = (
+            self._merge_item(existing, normalized_item)
+            if existing is not None
+            else normalized_item
+        )
 
         await redis.set(self._item_key(cache_key), self._serialize_item(merged_item))
 
