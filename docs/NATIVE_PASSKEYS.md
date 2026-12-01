@@ -28,11 +28,13 @@ Nginx 路由直接返回 JSON，未安装的文件返回 404，不会回退到�
 
 生产配置需单独审核并授权应用；Git 提交、Server 镜像发布不会自动重载宿主 Nginx。应用前先运行实际配置的 `nginx -t`，再按既有运维流程 reload，并逐个核对公网状态、MIME、响应正文、签名身份和平台关联结果。文件存在及 HTTP 200 本身不代表 App 已通过系统关联验证。
 
-## 已核验的 Android 分发身份
+## 已核验的分发身份
 
-`docker/passkeys/.well-known/assetlinks.json` 来自官方 `v2.0.16` 的 `MoviePilot-2.0.16-android-arm64-v8a.apk`。已核对 Release 的 SHA256SUMS、APK v2 签名和包名 `com.moviepilot.app`；证书 SHA-256 为 `10:C8:57:88:05:69:B6:29:23:D4:77:BE:D9:35:97:91:03:89:D0:E0:CC:C1:5C:DF:61:20:ED:79:34:93:4A:0C`。后续原生 App 必须延续相同正式证书，或经审核追加轮换证书。
+- **Apple（iOS / iPadOS）**：`docker/passkeys/.well-known/apple-app-site-association` 对应正式 Apple 开发者团队 `ZJTN8M3KZB` 与 Bundle ID `com.moviepilot.app`（`ZJTN8M3KZB.com.moviepilot.app`，与线上 APNs 生产配置 `PUSH_APNS_TEAM_ID` / `PUSH_APNS_TOPICS` 一致）。
+- **Android**：`docker/passkeys/.well-known/assetlinks.json` 来自官方 `v2.0.16` 的 `MoviePilot-2.0.16-android-arm64-v8a.apk`。已核对 Release 的 SHA256SUMS、APK v2 签名和包名 `com.moviepilot.app`；证书 SHA-256 为 `10:C8:57:88:05:69:B6:29:23:D4:77:BE:D9:35:97:91:03:89:D0:E0:CC:C1:5C:DF:61:20:ED:79:34:93:4A:0C`。后续原生 App 必须延续相同正式证书，或经审核追加轮换证书。
+- **HarmonyOS（应用市场版）**：`docker/passkeys/.well-known/applinking.json` 来自已签名上架产物 `MoviePilot-2.0.18-harmony-appgallery.app`（`sha256: 5f37bc84516c64a08358be4d94d6c1291ce0e16dc7fe6ba9d0883a09b352fbaa`），包名 `com.moviepilot.client`，`appIdentifier` 为 `6917623249574790360`。
 
-部署时仅复制已确认身份的平台文件到上述专用目录；未知 Apple/HarmonyOS 身份仍不生成文件，不能用占位文件启用平台。Nginx 和关联文件不打入 Python 业务镜像，需在宿主单独安装并测试、重载。
+部署时将上述三份文件安装到专用目录 `/home/www/passkeys/.well-known/`。Nginx 和关联文件不打入 Python 业务镜像，需在宿主单独安装并测试、重载。
 
 ## 平台验收与限制
 
