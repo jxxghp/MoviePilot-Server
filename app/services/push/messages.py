@@ -35,7 +35,8 @@ async def save_message(device: PushDevice, message: PushMessage) -> str:
     投递前原子暂存全文，每个绑定最多二十条，每条独立在二十四小时后过期。
     """
     identifier = secrets.token_hex(16)
-    payload = {**message.model_dump(exclude_none=True), "id": identifier, "origin": device.origin}
+    # 来源图标只由原生客户端解析，网页全文保持原有字段。
+    payload = {**message.model_dump(exclude_none=True, exclude={"icon"}), "id": identifier, "origin": device.origin}
     await get_redis().eval(STORE, 1, message_key(device), identifier,
                            json.dumps(payload, ensure_ascii=False), MESSAGE_TTL, MESSAGE_LIMIT)
     return identifier

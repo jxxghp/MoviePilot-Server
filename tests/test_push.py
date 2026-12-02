@@ -309,6 +309,68 @@ def test_apns_wire_signature_environment_payload_and_invalid_token(tmp_path):
     asyncio.run(scenario())
 
 
+def test_apns_payload_carries_optional_media_for_notification_extension(tmp_path):
+    """
+    海报与来源图标随 APNs 载荷交给通知扩展；无媒体时载荷不变，超限时先舍弃媒体而非正文。
+    """
+    private = ec.generate_private_key(ec.SECP256R1())
+    key_file = tmp_path / 'AuthKey.p8'
+    key_file.write_bytes(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    config = Settings(PUSH_APNS_KEY_FILE=str(key_file), PUSH_APNS_KEY_ID='KEY1234567',
+                      PUSH_APNS_TEAM_ID='TEAM123456', PUSH_APNS_TOPICS='com.example.moviepilot')
+    observed = []
+
+    def handler(request):
+        """
+        记录实际出站载荷，不访问 Apple。
+        """
+        observed.append(json.loads(request.content))
+        assert len(request.content) <= 4096
+        return httpx.Response(200)
+
+    async def scenario():
+        """
+        依次发送纯文本、带媒体和媒体超限的通知。
+        """
+        delivery = PushDelivery(config, transport=httpx.MockTransport(handler))
+        device = PushDevice(transport='apns', destination='c' * 64, owner=OWNER_A,
+                            topic='com.example.moviepilot', environment='sandbox', origin='https://moviepilot.test')
+        image = 'https://images.example.com/poster.jpg'
+        try:
+            assert (await delivery.send(device, PushMessage(owner=OWNER_A, title='测试', body='正文')))[0]
+            assert (await delivery.send(device, PushMessage(owner=OWNER_A, title='入库', body='正文', image=image)))[0]
+            assert (await delivery.send(device, PushMessage(owner=OWNER_A, title='签到', body='正文', icon='plugin:signin.png')))[0]
+            assert (await delivery.send(device, PushMessage(owner=OWNER_A, title='站点', body='正文', image=image, icon='site:12')))[0]
+            long_image = 'https://images.example.com/' + 'a' * 2000
+            assert (await delivery.send(device, PushMessage(owner=OWNER_A, title='长', body='中' * 700, image=long_image, icon='site:12')))[0]
+        finally:
+            await delivery.close()
+
+    asyncio.run(scenario())
+    plain, poster, icon, both, trimmed = observed
+    assert 'mutable-content' not in plain['aps'] and set(plain['moviepilot']) == {'origin', 'route', 'owner'}
+    assert poster['aps']['mutable-content'] == 1 and poster['moviepilot']['image'] == 'https://images.example.com/poster.jpg'
+    assert 'icon' not in poster['moviepilot']
+    assert icon['aps']['mutable-content'] == 1 and icon['moviepilot']['icon'] == 'plugin:signin.png'
+    assert both['moviepilot']['image'] == 'https://images.example.com/poster.jpg' and both['moviepilot']['icon'] == 'site:12'
+    assert trimmed['aps']['alert']['body'] == '中' * 700
+    assert 'image' not in trimmed['moviepilot'] and trimmed['moviepilot']['icon'] == 'site:12'
+
+
+@pytest.mark.parametrize('icon', ['site:0', 'site:abc', 'site:12345678901', 'plugin:', 'plugin:../secret.png', 'plugin:a/b.png',
+                                  'data:image/png;base64,AA', 'javascript:alert(1)', '/icon.png',
+                                  'https://user:secret@icons.test/icon.png', 'https://icons.test/a b.png'])
+def test_push_message_rejects_unresolvable_icons(icon):
+    """
+    来源图标只接受站点编号、插件图标文件名和无凭据网页地址。
+    """
+    with pytest.raises(ValueError):
+        PushMessage(owner=OWNER_A, icon=icon)
+    assert PushMessage(owner=OWNER_A).icon is None
+    for accepted in ('site:12', 'plugin:Paramount+_A.png', 'https://icons.test/plugin.png'):
+        assert PushMessage(owner=OWNER_A, icon=accepted).icon == accepted
+
+
 def test_logout_revokes_paired_web_devices_and_unconsumed_codes(monkeypatch, tmp_path):
     """
     App 安装注销同时撤销配对网页和未使用能力码，其他安装不受影响。
