@@ -98,6 +98,8 @@ PUSH_APNS_TOPICS=org.example.moviepilot
 
 `.p8` 私钥只挂载在 Server，不能放入 App。Bundle ID 必须出现在 topics 允许名单中；多个值以英文逗号连接。App 的开发/生产签名分别注册 sandbox/production 令牌，Server 使用对应 Apple HTTP/2 地址和 ES256 provider token。App 的签名步骤见 [MoviePilot-App README](https://github.com/jxxghp/MoviePilot-App#消息通知)。APNs 410 / Web Push 404、410 会清理失效绑定；清理带版本判断，避免旧失败删除刚轮换的令牌。
 
+原生通知的海报和来源图标由 App 的通知扩展加载。消息带 `image`（海报）或 `icon`（来源图标）时，APNs 载荷在 `aps` 中声明 `mutable-content`，并把这两个字段放进 `moviepilot` 对象；没有媒体的通知载荷保持不变。`icon` 只接受 `site:<站点ID>`、`plugin:<图标文件名>` 或无凭据的 HTTP(S) 地址，由 App 结合本机缓存和实例地址解析，Server 不下载、不保存图标内容，也不随网页推送下发。加入媒体后超过 4 KiB 时依次舍弃海报、图标，正文仍超限才拒绝投递。来源图标需要先更新 Server，再更新 MoviePilot 后端；后端遇到旧 Server 拒绝该字段时会去掉图标重发。
+
 此功能默认关闭，没有配置密钥时管理和发送接口不可用。测试覆盖实例/用户隔离、一次性码防重放、注销、令牌轮换、真实载荷加密和签名；本机传输替身或模拟器注入不代表已通过真实 iPhone 的后台、锁屏投递验收。
 
 实现参考了 [MoviePilotLite](https://github.com/singleton-altman/MoviePilotLite) 的设备绑定与通知点击流程，以及 [MoviePilotAppPush](https://github.com/buzhengg/MoviePilotAppPush) 的 APNs 中转思路，独立实现本服务的鉴权与双通道投递。Lite 的 JPush 在 iOS 最终也依赖 APNs；免费自签采用 [WebKit 支持的主屏幕 Web Push](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)。通知网页的品牌图标沿用 MoviePilot-Frontend / MoviePilot-App 的 MIT 资源。

@@ -98,7 +98,15 @@ class PushDelivery:
             return False, False, "APNs 未配置"
         payload = {"aps": {"alert": {"title": message.title, "body": message.body}, "sound": "default"},
                    "moviepilot": {"origin": device.origin, "route": message.route, "owner": device.owner}}
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        # 海报和来源图标由通知扩展加载；带任一字段时才请求扩展处理，旧通知载荷保持不变。
+        media = {key: value for key in ("image", "icon") if (value := getattr(message, key))}
+        encoded = self._apns_payload(payload, media)
+        # 可选媒体不得挤占正文：超限时先放弃海报、再放弃图标，仍超限才拒绝。
+        for field in ("image", "icon"):
+            if len(encoded) <= 4096:
+                break
+            media.pop(field, None)
+            encoded = self._apns_payload(payload, media)
         if len(encoded) > 4096:
             return False, False, "通知超过 APNs 4 KiB 上限"
         host = "api.sandbox.push.apple.com" if device.environment == "sandbox" else "api.push.apple.com"
@@ -119,6 +127,16 @@ class PushDelivery:
             return False, gone, f"APNs 拒绝（{response.status_code}）"
         except (httpx.HTTPError, OSError, ValueError, jwt.PyJWTError):
             return False, False, "APNs 连接或密钥配置失败"
+
+    @staticmethod
+    def _apns_payload(payload: dict, media: dict[str, str]) -> bytes:
+        """
+        合并可选媒体字段并编码；存在媒体时声明 mutable-content 交给通知扩展补全展示。
+        """
+        if not media:
+            return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        merged = {"aps": {**payload["aps"], "mutable-content": 1}, "moviepilot": {**payload["moviepilot"], **media}}
+        return json.dumps(merged, ensure_ascii=False, separators=(",", ":")).encode()
 
     def _send_web(self, device: PushDevice, message: PushMessage, identifier: str = "") -> tuple[bool, bool, str]:
         """

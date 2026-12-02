@@ -2,6 +2,7 @@
 私有推送中转的注册、配对与有界消息协议。
 """
 
+import re
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -87,6 +88,7 @@ class PushMessage(BaseModel):
     body: str = Field(default="", max_length=65536, description="纯文本消息全文，网页推送仅携带预览，全文由绑定设备读取")
     route: str = Field(default="/?shotcut=message", max_length=2048, description="实例内跳转路由")
     image: str | None = Field(default=None, max_length=2048, description="由接收设备加载的 HTTP(S) 海报地址，旧客户端可不提供")
+    icon: str | None = Field(default=None, max_length=2048, description="通知来源图标引用：HTTP(S) 地址、site:<站点ID> 或 plugin:<图标文件名>，由原生客户端解析，旧客户端可不提供")
 
     @field_validator("image")
     @classmethod
@@ -101,6 +103,21 @@ class PushMessage(BaseModel):
                 or parsed.username is not None or parsed.password is not None
                 or "\\" in value or any(ord(char) <= 32 or ord(char) == 127 for char in value)):
             raise ValueError("海报必须是无凭据的 HTTP(S) 地址")
+        return value
+
+    @field_validator("icon")
+    @classmethod
+    def validate_icon(cls, value: str | None) -> str | None:
+        """
+        只接受客户端可自行解析的站点编号、插件图标文件名或无凭据网页图片，不传递图标内容。
+        """
+        if value is None or re.fullmatch(r"site:[1-9][0-9]{0,9}|plugin:[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", value):
+            return value
+        parsed = urlsplit(value)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or "\\" in value or any(ord(char) <= 32 or ord(char) == 127 for char in value)):
+            raise ValueError("来源图标必须是站点编号、插件图标文件名或无凭据的 HTTP(S) 地址")
         return value
 
     @field_validator("route")
