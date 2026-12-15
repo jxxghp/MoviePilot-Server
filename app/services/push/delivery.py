@@ -5,6 +5,8 @@
 import asyncio
 import base64
 import json
+import re
+import secrets
 import time
 from pathlib import Path
 
@@ -22,6 +24,9 @@ from app.schemas.push import PushMessage
 from app.services.push.messages import save_message
 
 
+_HARMONY_AUDIENCE = "https://oauth-login.cloud.huawei.com/oauth2/v3/token"
+
+
 class PushDelivery:
     """
     每个 worker 复用一个 HTTP/2 客户端，退出时释放；私钥始终留在 Server。
@@ -35,6 +40,8 @@ class PushDelivery:
         self.transport = transport
         self.client = None
         self.jwt_cache = ("", 0.0)
+        self.harmony_jwt_cache = ("", "", 0.0)
+        self.harmony_lock = asyncio.Lock()
         self.web_semaphore = asyncio.Semaphore(4)
 
     async def close(self) -> None:
@@ -64,6 +71,41 @@ class PushDelivery:
         public = private.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
         return base64.urlsafe_b64encode(public).decode().rstrip("=")
 
+    def _harmony_jwt(self) -> tuple[str, str, float]:
+        """
+        使用 AppGallery Connect 服务账号生成 HarmonyOS V3 所需的 PS256 JWT。
+        """
+        credentials = json.loads(Path(self.config.PUSH_HARMONY_KEY_FILE).read_text(encoding="utf-8"))
+        project, key_id, issuer = (credentials[field] for field in ("project_id", "key_id", "sub_account"))
+        if not isinstance(project, str) or not re.fullmatch(r"[0-9]{1,32}", project):
+            raise ValueError("无效的 Push Kit 项目 ID")
+        if any(not isinstance(value, str) or not value for value in (key_id, issuer)):
+            raise ValueError("无效的 Push Kit 服务账号")
+        issued_at = int(time.time())
+        token = jwt.encode({"iss": issuer, "aud": _HARMONY_AUDIENCE, "iat": issued_at, "exp": issued_at + 3600},
+                           credentials["private_key"], algorithm="PS256", headers={"kid": key_id})
+        return project, token, issued_at + 3000
+
+    async def _harmony_credentials(self, topic: str) -> tuple[str, str]:
+        """
+        单进程只生成一份有效签名。包名和云端授权均须由 Server 运营者配置。
+        """
+        if not self.config.PUSH_HARMONY_KEY_FILE or topic not in self.config.PUSH_HARMONY_TOPICS.split(","):
+            return "", ""
+        async with self.harmony_lock:
+            if self.harmony_jwt_cache[2] <= time.time():
+                self.harmony_jwt_cache = await asyncio.to_thread(self._harmony_jwt)
+            return self.harmony_jwt_cache[:2]
+
+    async def harmony_available(self, topic: str) -> bool:
+        """
+        注册前确认应用白名单和本地服务账号密钥可用。实际云端接受由试发接口确认。
+        """
+        try:
+            return bool((await self._harmony_credentials(topic))[1])
+        except (OSError, ValueError, TypeError, KeyError, jwt.PyJWTError):
+            return False
+
     def _apns_jwt(self) -> str:
         """
         每五十分钟更新 ES256 provider token，设备令牌不参与签名。
@@ -88,7 +130,44 @@ class PushDelivery:
                 except RedisError:
                     return False, False, "消息全文暂存失败，请稍后重试"
                 return await asyncio.to_thread(self._send_web, device, message, identifier)
+        if device.transport == "harmony":
+            return await self._send_harmony(device, message)
         return await self._send_apns(device, message)
+
+    async def _send_harmony(self, device: PushDevice, message: PushMessage) -> tuple[bool, bool, str]:
+        """
+        系统按账号绑定显示。锁屏文案保持通用，点击后由 App 核对仍有效的安装归属。
+        """
+        try:
+            project, authorization = await self._harmony_credentials(device.topic)
+            if not authorization:
+                return False, False, "鸿蒙 Push Kit 未配置"
+            identifier = secrets.token_hex(16)
+            notification = {
+                "category": "MARKETING", "title": "MoviePilot", "body": "你有一条新的通知",
+                "profileId": device.installation, "appMessageId": identifier, "foregroundShow": True,
+                "clickAction": {"actionType": 0, "data": {"mpNoticeId": identifier,
+                                                         "mpNoticeProfile": device.installation,
+                                                         "mpNoticeRoute": message.route}},
+            }
+            # 深链过长时收敛到消息中心，保持通知请求大小稳定。
+            if len(message.route.encode()) > 1024:
+                notification["clickAction"]["data"]["mpNoticeRoute"] = "/?shotcut=message"
+            payload = {"payload": {"notification": notification},
+                       "target": {"token": [json.loads(device.destination)["token"]]}, "pushOptions": {"ttl": 300}}
+            if self.client is None:
+                self.client = httpx.AsyncClient(http2=True, timeout=15, transport=self.transport)
+            response = await self.client.post(f"https://push-api.cloud.huawei.com/v3/{project}/messages:send",
+                                              json=payload, headers={"authorization": f"Bearer {authorization}",
+                                                                     "push-type": "0"})
+            result = response.json()
+            code = result.get("code") if isinstance(result, dict) else None
+            if response.status_code == 200 and code == "80000000":
+                return True, False, "已提交 Push Kit"
+            # 华为的全令牌无效响应也可能来自配置错误，保留绑定供令牌更新或管理员修复。
+            return False, False, f"Push Kit 拒绝（HTTP {response.status_code}）"
+        except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError, jwt.PyJWTError):
+            return False, False, "Push Kit 连接或密钥配置失败"
 
     async def _send_apns(self, device: PushDevice, message: PushMessage) -> tuple[bool, bool, str]:
         """

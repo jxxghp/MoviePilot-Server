@@ -121,7 +121,12 @@ async def _save_device(db: AsyncSession, values: dict) -> PushDevice:
     原子替换同一安装绑定；端点竞争返回可重试冲突，不遗留半完成绑定。
     """
     values.update(id=secrets.token_hex(16), revision=secrets.token_hex(16), updated_at=int(time.time()))
-    destination = json.loads(values["destination"])["endpoint"] if values["transport"] == "webpush" else values["destination"]
+    if values["transport"] == "harmony":
+        destination = json.loads(values["destination"])["token"]
+    elif values["transport"] == "webpush":
+        destination = json.loads(values["destination"])["endpoint"]
+    else:
+        destination = values["destination"]
     values["fingerprint"] = digest(destination)
     existing = (await db.execute(select(PushDevice.owner).where(
         PushDevice.namespace == values["namespace"], PushDevice.installation == values["installation"],

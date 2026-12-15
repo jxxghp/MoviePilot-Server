@@ -12,7 +12,7 @@ import httpx
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi import FastAPI
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -52,6 +52,12 @@ class DeliveryDouble:
         仅让配对接口通过配置检查，不参与浏览器加密。
         """
         return "public-test-key"
+
+    async def harmony_available(self, topic):
+        """
+        只开放测试用的 HarmonyOS 包名，模拟 Server 白名单。
+        """
+        return topic == "com.example.moviepilot.harmony"
 
     async def send(self, device, message):
         """
@@ -303,6 +309,93 @@ def test_apns_wire_signature_environment_payload_and_invalid_token(tmp_path):
             accepted, gone, reason = await delivery.send(device, PushMessage(owner=OWNER_A, body='中' * 3000))
             assert not accepted and not gone and '4 KiB' in reason
             assert len(observed) == 1
+        finally:
+            await delivery.close()
+
+    asyncio.run(scenario())
+
+
+def test_harmony_registration_rebind_and_installation_test_scope(monkeypatch, tmp_path):
+    """
+    同一 Push Kit 令牌切换账号后只能命中新安装，试发不会发送到旧账号或其它设备。
+    """
+    async def scenario(client, _factory, delivery, _redis):
+        """
+        通过真实 HTTP 路由验证身份、注册、试发、撤销和旧测试请求。
+        """
+        binding = {"origin": "https://moviepilot.test", "owner": OWNER_A, "installation": "1" * 32,
+                   "token": "Mixed_Case+Token-1234=", "topic": "com.example.moviepilot.harmony"}
+        assert (await client.post("/push/devices/harmony", json=binding)).status_code == 401
+        rejected = await client.post("/push/devices/harmony", headers=auth(), json={**binding, "topic": "unconfigured"})
+        assert rejected.status_code == 409
+        registered = await client.post("/push/devices/harmony", headers=auth(), json=binding)
+        assert registered.status_code == 200 and registered.json()["transport"] == "harmony"
+
+        rebound = {**binding, "owner": OWNER_B, "installation": "2" * 32}
+        assert (await client.post("/push/devices/harmony", headers=auth(), json=rebound)).status_code == 200
+        old_test = {"owner": OWNER_A, "installation": binding["installation"]}
+        new_test = {"owner": OWNER_B, "installation": rebound["installation"]}
+        assert (await client.post("/push/devices/harmony/test", headers=auth(), json=old_test)).status_code == 404
+        assert (await client.post("/push/devices/harmony/test", headers=auth(KEY_B), json=new_test)).status_code == 404
+        assert (await client.post("/push/devices/harmony/test", headers=auth(), json=new_test)).json()["accepted"] == 1
+        assert len(delivery.calls) == 1
+        assert delivery.calls[0][1] == OWNER_B
+        assert json.loads(delivery.calls[0][2])["token"] == binding["token"]
+        assert (await client.request("DELETE", "/push/devices", headers=auth(), json=new_test)).status_code == 200
+        assert (await client.post("/push/devices/harmony/test", headers=auth(), json=new_test)).status_code == 404
+
+    run_scenario(monkeypatch, tmp_path, scenario)
+
+
+def test_harmony_wire_profile_generic_preview_and_provider_acceptance(tmp_path):
+    """
+    验证 V3 PS256 签名、设备账号、大小写令牌、点击参数和云端受理判断。
+    """
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key_file = tmp_path / "harmony.json"
+    pem = private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    key_file.write_text(json.dumps({"project_id": "123456789", "key_id": "key-01", "sub_account": "push-test",
+                                    "private_key": pem.decode()}), encoding="utf-8")
+    config = Settings(PUSH_HARMONY_KEY_FILE=str(key_file), PUSH_HARMONY_TOPICS="com.example.moviepilot.harmony")
+    responses = iter(["80000000", "80300007"])
+    installation = "2" * 32
+    token = "CaseSensitiveToken123"
+
+    def handler(request):
+        """
+        验证真实发送载荷，在外部网络边界分别返回成功和华为业务失败。
+        """
+        assert str(request.url) == "https://push-api.cloud.huawei.com/v3/123456789/messages:send"
+        assert request.headers["push-type"] == "0"
+        auth_token = request.headers["authorization"].split()[1]
+        assert jwt.get_unverified_header(auth_token)["kid"] == "key-01"
+        claims = jwt.decode(auth_token, private.public_key(), algorithms=["PS256"],
+                            audience="https://oauth-login.cloud.huawei.com/oauth2/v3/token", issuer="push-test")
+        assert claims["exp"] - claims["iat"] == 3600
+        payload = json.loads(request.content)
+        notification = payload["payload"]["notification"]
+        assert notification["title"] == "MoviePilot"
+        assert "private text" not in request.content.decode()
+        assert notification["profileId"] == installation and notification["foregroundShow"]
+        assert notification["clickAction"]["data"] == {"mpNoticeId": notification["appMessageId"],
+                                                        "mpNoticeProfile": installation,
+                                                        "mpNoticeRoute": "/?shotcut=message"}
+        assert payload["target"]["token"] == [token]
+        return httpx.Response(200, json={"code": next(responses)})
+
+    async def scenario():
+        """
+        同一投递器复用云凭据，只有实际成功码才返回已接受。
+        """
+        delivery = PushDelivery(config, transport=httpx.MockTransport(handler))
+        device = PushDevice(transport="harmony", destination=json.dumps({"token": token}), owner=OWNER_A,
+                            topic="com.example.moviepilot.harmony", installation=installation)
+        try:
+            assert await delivery.harmony_available(device.topic)
+            assert not await delivery.harmony_available("invalid.topic")
+            message = PushMessage(owner=OWNER_A, body="private text")
+            assert (await delivery.send(device, message))[:2] == (True, False)
+            assert (await delivery.send(device, message))[:2] == (False, False)
         finally:
             await delivery.close()
 

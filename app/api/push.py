@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.db.deps import get_db
 from app.models.push import PushDevice, PushRelay
-from app.schemas.push import PushEnrollment, PushMessage, PushPairing, PushRegistration, PushRemoval, PushRotation, WebManagement, WebMessage, WebRegistration, WebRestoration
+from app.schemas.push import HarmonyPushRegistration, PushEnrollment, PushMessage, PushPairing, PushRegistration, PushRemoval, PushRotation, WebManagement, WebMessage, WebRegistration, WebRestoration
 from app.services.push.delivery import PushDelivery, push_delivery
 from app.services.push.enrollment import authenticated_relay, enroll, rotate
 from app.services.push.messages import latest_message, read_message
@@ -150,6 +150,22 @@ async def unregister_device(body: PushRemoval, namespace: str = Depends(relay_na
     return {"removed": True}
 
 
+@router.post("/devices/harmony")
+async def register_harmony_device(body: HarmonyPushRegistration, namespace: str = Depends(relay_namespace),
+                                  db: AsyncSession = Depends(get_db), delivery: PushDelivery = Depends(get_delivery)):
+    """
+    仅允许后端为当前实例及账号提交支持的 HarmonyOS 安装，保留系统令牌的大小写。
+    """
+    if not await delivery.harmony_available(body.topic):
+        raise HTTPException(409, "此 App 的鸿蒙 Push Kit 通道尚未配置")
+    item = body.model_dump(exclude={"token"})
+    item.update(namespace=namespace, transport="harmony", destination=json.dumps({"token": body.token}),
+                secret_hash="", parent_installation=body.installation)
+    async with binding_lock(namespace, body.owner, body.installation):
+        device = await save_device(db, item)
+    return {"id": device.id, "transport": "harmony"}
+
+
 @router.get("/devices")
 async def list_devices(owner: str = Query(pattern=r"^[a-zA-Z0-9_-]+$", min_length=16, max_length=64),
                        namespace: str = Depends(relay_namespace), db: AsyncSession = Depends(get_db)):
@@ -248,13 +264,11 @@ async def test_subscription(body: WebManagement, db: AsyncSession = Depends(get_
     return {"accepted": accepted, "reason": reason}
 
 
-@router.post("/messages")
-async def send_message(body: PushMessage, namespace: str = Depends(relay_namespace), db: AsyncSession = Depends(get_db),
-                       delivery: PushDelivery = Depends(get_delivery)):
+async def _send_to_devices(db: AsyncSession, delivery: PushDelivery, body: PushMessage,
+                           devices: list[PushDevice]) -> dict:
     """
-    向一个用户的持久设备逐个投递，明确区分服务接受与手机实际展示。
+    投递到已授权的设备集合。过期结果按查询时版本删除，保留稍后重新注册的设备。
     """
-    devices = await devices_for_owner(db, namespace, body.owner)
     accepted = 0
     failed = []
     results = await asyncio.gather(*(delivery.send(device, body) for device in devices))
@@ -265,6 +279,29 @@ async def send_message(body: PushMessage, namespace: str = Depends(relay_namespa
         if gone:
             await prune_revision(db, device)
     return {"total": len(devices), "accepted": accepted, "failed": failed}
+
+
+@router.post("/messages")
+async def send_message(body: PushMessage, namespace: str = Depends(relay_namespace), db: AsyncSession = Depends(get_db),
+                       delivery: PushDelivery = Depends(get_delivery)):
+    """
+    向一个用户的持久设备逐个投递，明确区分服务接受与手机实际展示。
+    """
+    return await _send_to_devices(db, delivery, body, await devices_for_owner(db, namespace, body.owner))
+
+
+@router.post("/devices/harmony/test")
+async def test_harmony_device(body: PushRemoval, namespace: str = Depends(relay_namespace),
+                              db: AsyncSession = Depends(get_db), delivery: PushDelivery = Depends(get_delivery)):
+    """
+    试发仅选择当前账号的指定鸿蒙安装，正文使用服务端固定文案。
+    """
+    devices = [device for device in await devices_for_owner(db, namespace, body.owner)
+               if device.installation == body.installation and device.transport == "harmony"]
+    if not devices:
+        raise HTTPException(404, "当前鸿蒙设备尚未绑定")
+    message = PushMessage(owner=body.owner, title="MoviePilot 测试通知", body="通知服务已连接")
+    return await _send_to_devices(db, delivery, message, devices)
 
 
 @router.post("/subscriptions/message", dependencies=[Depends(anonymous_limit)])
