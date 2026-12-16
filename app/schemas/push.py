@@ -67,6 +67,16 @@ class PushPairing(PushOwner):
     installation: str = Field(min_length=16, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$", description="发起绑定的 App 安装标识")
 
 
+class HarmonyPushRegistration(PushOwner):
+    """
+    HarmonyOS 应用安装与已绑定的系统账号标识，由 MoviePilot 后端转发。
+    """
+
+    installation: str = Field(pattern=r"^[a-f0-9]{32}$", description="绑定到当前 App 账号的随机标识")
+    token: str = Field(min_length=16, max_length=512, pattern=r"^[!-~]+$", description="保持大小写的 Push Kit 令牌")
+    topic: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_.]+$", description="实际安装包的应用标识")
+
+
 class PushRemoval(BaseModel):
     """
     后端按当前用户与安装移除绑定。

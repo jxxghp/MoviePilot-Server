@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     PUSH_APNS_TEAM_ID: str = ""
     PUSH_APNS_KEY_ID: str = ""
     PUSH_APNS_TOPICS: str = ""
+    # AppGallery Connect 服务账号 JSON 仅供 Server 签名，逗号分隔的包名限制可注册的应用。
+    PUSH_HARMONY_KEY_FILE: str = ""
+    PUSH_HARMONY_TOPICS: str = ""
 
     # 服务器配置
     HOST: str = "0.0.0.0"
